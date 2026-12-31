@@ -1088,6 +1088,64 @@ pure def opaqueKey(n: int): K::SecretCode = Map(0 -> 0).get(keyAt(n) + 0)`, {
     }
   });
 
+  it("preserves wide-integer slots in structural equality and nested list includes", async () => {
+    const dir = makeTempDir("vs-wide-eq-");
+    const md = `# WideEq
+
+## Types
+
+### Types
+
+\`\`\`quint
+import num.* from "./num"
+
+type State = {
+  amounts: List[U64],
+  balances: str -> U64,
+  byId: U64 -> str,
+  nested: List[List[U64]]
+}
+\`\`\`
+
+## Operations
+
+### Structural equality and includes with wide-integer literals
+
+\`\`\`quint
+pure val initial: State = {
+  amounts: List(1),
+  balances: Map("a" -> 1),
+  byId: Map(1 -> "a"),
+  nested: List(List(1))
+}
+
+pure def noop(s: State): State = s
+pure def eqListRight(s: State): bool = s.amounts == List(1)
+pure def eqListLeft(s: State): bool = List(1) == s.amounts
+pure def neqList(s: State): bool = s.amounts != List(1)
+pure def eqListCond(s: State, flag: bool): bool = s.amounts == (if (flag) List(1) else List(2))
+pure def eqMapRight(s: State): bool = s.balances == Map("a" -> 1)
+pure def eqMapPut(s: State): bool = s.balances.put("b", 2) == Map("a" -> 1).put("b", 2)
+pure def eqWideKeyMap(s: State): bool = s.byId == Map(1 -> "a")
+pure def eqNestedList(s: State): bool = s.nested == List(List(1))
+pure def hasNestedOne(s: State): bool = s.nested.includes(List(1))
+\`\`\`
+`;
+    const specs = readSpecs(dir, { "spec/wideEq.md": md });
+    const { modules } = await compileAndLoad(specs);
+    const mod = modules.get("wideEq")!;
+    expect(mod.eqListRight(mod.initial)).toBe(true);
+    expect(mod.eqListLeft(mod.initial)).toBe(true);
+    expect(mod.neqList(mod.initial)).toBe(false);
+    expect(mod.eqListCond(mod.initial, true)).toBe(true);
+    expect(mod.eqListCond(mod.initial, false)).toBe(false);
+    expect(mod.eqMapRight(mod.initial)).toBe(true);
+    expect(mod.eqMapPut(mod.initial)).toBe(true);
+    expect(mod.eqWideKeyMap(mod.initial)).toBe(true);
+    expect(mod.eqNestedList(mod.initial)).toBe(true);
+    expect(mod.hasNestedOne(mod.initial)).toBe(true);
+  });
+
   it("reports a secret-bearing counterexample with its rule citation and replay seed intact", async () => {
     const { spec, specs, model, domain } = await generated("sealed", `
 const gate: (int) => int

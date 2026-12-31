@@ -147,8 +147,10 @@ class ExprPrinter {
   readonly renamed = new Map<string, string>();
   readonly matchedAs = new Map<string, string>();
   locals = new Map<string, string>();
+  localDecls = new Map<string, Json>();
   wideLocals = new Set<string>();
   readonly wideVals = new Set<string>();
+  readonly valDecls = new Map<string, Json>();
   readonly funDecls = new Map<string, { params: Json[]; result: Json }>();
   usesBigInt = false;
   localId = 0;
@@ -170,9 +172,11 @@ class ExprPrinter {
   prepare(defs: { vals: Json[]; funs: Json[]; sig: (d: Json) => { params: Param[]; result: Json } }) {
     const { types, inferred } = this.scope;
     this.wideVals.clear();
+    this.valDecls.clear();
     this.funDecls.clear();
     for (const v of defs.vals) {
       const t = v.typeAnnotation ?? inferred(v.id);
+      if (t) this.valDecls.set(v.name, t);
       if (types.isWideInt(t)) this.wideVals.add(v.name);
     }
     for (const f of defs.funs) {
@@ -215,16 +219,21 @@ class ExprPrinter {
 
   reference(name: string) { return this.locals.get(name) ?? this.scope.ref(name); }
 
-  scoped<T>(names: string[], render: () => T, wideParams: ReadonlySet<string> = new Set()): T {
+  scoped<T>(names: string[], render: () => T, wideParams: ReadonlySet<string> = new Set(), decls: ReadonlyMap<string, Json> = new Map()): T {
     const outer = this.locals;
+    const outerDecls = this.localDecls;
     const outerWide = this.wideLocals;
     this.locals = new Map([...outer, ...names.map((name) => [name, name] as const)]);
+    this.localDecls = new Map([...outerDecls]);
     this.wideLocals = new Set([...outerWide]);
     for (const name of names) {
+      const d = decls.get(name);
+      if (d) this.localDecls.set(name, d);
+      else this.localDecls.delete(name);
       if (wideParams.has(name)) this.wideLocals.add(name);
       else this.wideLocals.delete(name);
     }
-    try { return render(); } finally { this.locals = outer; this.wideLocals = outerWide; }
+    try { return render(); } finally { this.locals = outer; this.localDecls = outerDecls; this.wideLocals = outerWide; }
   }
 
   sealed(e: Json, printed: Printed): Printed {
@@ -295,6 +304,26 @@ class ExprPrinter {
 
   fieldTypeOf(rec: Json | undefined, name: string): Json | undefined {
     return rec && rec.kind === "rec" ? this.scope.types.fields(rec).find((f) => f.fieldName === name)?.fieldType : undefined;
+  }
+
+  exprSlot(e: Json): Json | undefined {
+    if (e.kind === "app" && e.opcode === "field") {
+      const fType = this.fieldTypeOf(this.declaredRec(e.args[0]), e.args[1].value);
+      if (fType) return fType;
+    }
+    if (e.kind === "app") {
+      const decl = this.funDecls.get(e.opcode);
+      if (decl) return decl.result;
+      if ((e.opcode === "put" || e.opcode === "set" || e.opcode === "append" || e.opcode === "concat" || e.opcode === "tail" || e.opcode === "select") && e.args.length) {
+        const base = this.exprSlot(e.args[0]);
+        if (base) return base;
+      }
+    }
+    if (e.kind === "name") {
+      if (this.locals.has(e.name)) return this.localDecls.get(e.name) ?? this.scope.inferred(e.id);
+      return this.valDecls.get(e.name) ?? this.scope.importedDeclaredType?.(e.name) ?? this.scope.inferred(e.id);
+    }
+    return this.scope.inferred(e.id);
   }
 
   mapKey(m: Json, k: Json) {
@@ -417,8 +446,11 @@ class ExprPrinter {
     const sideRaw = (x: Json) => this.withIntMode("auto", () => (compares ? this.at("strings", () => this.exRaw(x)) : this.exRaw(x)));
     const structural = compares && !types.isScalar(this.typeOf(a[0].id)) && this.comparable(a[0]);
     if (structural && !proof) {
-      const [l0] = sideRaw(a[0]);
-      const [l1] = sideRaw(a[1]);
+      const s0 = this.exprSlot(a[0]);
+      const s1 = this.exprSlot(a[1]);
+      const slot = types.hasWideInt(s0) ? s0 : types.hasWideInt(s1) ? s1 : undefined;
+      const [l0] = this.withSlot(slot, () => sideRaw(a[0]));
+      const [l1] = this.withSlot(slot, () => sideRaw(a[1]));
       return op === "eq" ? [this.equal(l0, l1), ATOM, false] : [`!${this.equal(l0, l1)}`, UNARY, false];
     }
     const [t0, p0, w0] = sideRaw(a[0]);
@@ -570,7 +602,8 @@ class ExprPrinter {
         const which = acc?.name.match(LIST_HELPER)?.[1] ?? "";
         const method = LIST_HELPERS[which]?.method;
         const inner = a[2].expr?.args?.[1];
-        const elemType = resolve(this.typeOf(a[0].id)).elem;
+        const recvSlot = this.exprSlot(a[0]);
+        const elemType = recvSlot && resolve(recvSlot).kind === "list" ? resolve(recvSlot).elem : resolve(this.typeOf(a[0].id)).elem;
         if (which === "every") return [`!${recv()}.some(${this.arrow([item], inner, true, [elemType])})`, UNARY, false];
         const mapped = () => (proof && method === "map" && holdsLiteral(a[0]) ? this.ascribe(recv(), tsType(this.typeOf(a[0].id))) : recv());
         if (method && !(proof && this.constant && method === "map")) {
@@ -580,7 +613,8 @@ class ExprPrinter {
         if (which === "includes") {
           const [v, t] = [inner.args[1], this.typeOf(inner.args[1].id)];
           const value = this.at("none", () => this.exSlot(v, elemType, TERNARY));
-          return [isScalar(t) || (this.comparable(v) && proof) ? `${recv()}.includes(${value})` : `${recv()}.some((x0: ${tsType(t)}) => ${this.equal("x0", value)})`, ATOM, false];
+          const itemType = types.hasWideInt(elemType) ? elemType : t;
+          return [isScalar(itemType) || (this.comparable(v) && proof) ? `${recv()}.includes(${value})` : `${recv()}.some((x0: ${tsType(itemType)}) => ${this.equal("x0", value)})`, ATOM, false];
         }
         const accSlot = this.currentSlot ?? inferred(e.id);
         const [initText, initPrec, initWide] = this.at("none", () => (
@@ -746,11 +780,11 @@ class ExprPrinter {
   body(e: Json, params: Json[] = [], resultSlot?: Json): string[] {
     const { types, inferred, bind, proof } = this.scope;
     const wideParams = new Set<string>();
-    if (!proof) {
-      for (const p of params) {
-        const pt = p.typeAnnotation ?? inferred(p.id);
-        if (types.isWideInt(pt)) wideParams.add(p.name);
-      }
+    const paramDecls = new Map<string, Json>();
+    for (const p of params) {
+      const pt = p.typeAnnotation ?? inferred(p.id);
+      if (pt) paramDecls.set(p.name, pt);
+      if (!proof && types.isWideInt(pt)) wideParams.add(p.name);
     }
     return this.scoped(params.map((p) => p.name), () => {
       const lines: string[] = [];
@@ -767,11 +801,12 @@ class ExprPrinter {
         const rhs = !proof && types.isWideInt(t) ? this.promoteBig(e.opdef.expr, rhsText, ATOM, rhsWide, ARROW) : rhsText;
         lines.push(`const ${local}${annotation} = ${rhs};`);
         this.locals.set(name, local);
+        this.localDecls.set(name, t);
         if (!proof && (rhsWide || types.isWideInt(t))) this.wideLocals.add(name);
         else this.wideLocals.delete(name);
       }
       return [...lines, `return ${this.exSlot(e, resultSlot)};`];
-    }, wideParams);
+    }, wideParams, paramDecls);
   }
 
   constantEx(e: Json, slot?: Json): string {
