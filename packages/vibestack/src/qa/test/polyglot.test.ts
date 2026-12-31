@@ -148,6 +148,30 @@ describe("qa/runners parsers and selection", () => {
     expect(cases[3]!.status).toBe("skipped");
   });
 
+  it("handles quoted > in JUnit attributes, preserves CDATA literals, ignores stdout tags, and survives out-of-range numeric entities", () => {
+    const xml = `<testsuite name="EdgeCases">
+      <testcase classname="Suite" name="a -> b" time="0.010" />
+      <testcase classname="Suite" name="gt_failure" time="0.020">
+        <failure message="expected x > 0 &amp; y &lt; 10"><![CDATA[raw &lt;tag&gt; and &#38;stay]]></failure>
+      </testcase>
+      <testcase classname="Suite" name="stdout_mentions_tags" time="0.005">
+        <system-out>logged &lt;skipped/&gt; and <skipped/> and <failure message="not real"/></system-out>
+      </testcase>
+      <testcase classname="Suite" name="bad_entity" time="0.002">
+        <failure message="bad &#x110000; and &#9999999; and &#38;lt;">trace</failure>
+      </testcase>
+    </testsuite>`;
+
+    const cases = parseJunitXml(xml);
+    expect(cases).toHaveLength(4);
+    expect(cases[0]).toMatchObject({ name: "a -> b", status: "passed", durationMs: 10 });
+    expect(cases[1]).toMatchObject({ name: "gt_failure", status: "failed" });
+    expect(cases[1]!.failureMessages[0]).toBe("expected x > 0 & y < 10\nraw &lt;tag&gt; and &#38;stay");
+    expect(cases[2]).toMatchObject({ name: "stdout_mentions_tags", status: "passed", failureMessages: [] });
+    expect(cases[3]).toMatchObject({ name: "bad_entity", status: "failed" });
+    expect(cases[3]!.failureMessages[0]).toContain("bad &#x110000; and &#9999999; and &lt;");
+  });
+
   it("parses forge test --json output with compiler log preamble and mixed duration formats", () => {
     const forgeOut = [
       "[⠒] Compiling...",
